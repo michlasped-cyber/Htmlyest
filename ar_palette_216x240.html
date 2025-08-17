@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+  <title>WebXR AR → 216×240 @ 4³ Colors (Circle Anchor)</title>
+  <style>
+    :root { --pad: 12px; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      margin: var(--pad);
+      line-height: 1.45;
+      background: #111;
+      color: #eee;
+      overflow: hidden;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.1rem; }
+    .hint { margin: 0 0 10px; color: #cfcfcf; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    button {
+      padding: 8px 12px; border: 1px solid #444; background: #1d1d1d; color: #eee; border-radius: 8px; cursor: pointer;
+    }
+    button:hover { background: #242424; }
+    #panel { position: relative; }
+    #display {
+      image-rendering: pixelated;
+      border: 1px solid #444;
+      width: min(100vw - 2*var(--pad), 864px);
+      height: auto;
+      aspect-ratio: 864 / 960;
+      background: #000;
+      display: block;
+    }
+    #overlayMsg {
+      position: absolute;
+      left: 8px;
+      top: 8px;
+      background: rgba(0,0,0,0.6);
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 0.9rem;
+      display: none;
+    }
+    .hidden { display: none !important; }
+    a { color: #9cd1ff; }
+  </style>
+</head>
+<body>
+  <h1>AR circle anchored on a plane → quantized 216×240</h1>
+  <p class="hint">Tap <b>Start AR</b>. On a flat surface, move your phone until a reticle appears; tap to place a circle. It stays anchored as you move. The output is downsampled to 216×240 and quantized to the 4³ palette (63,127,191,255 per channel).</p>
+
+  <div class="row">
+    <button id="startBtn">Start AR</button>
+    <button id="placeBtn" class="hidden">Place circle</button>
+    <button id="endBtn" class="hidden">End AR</button>
+    <button id="saveBtn" disabled>Save PNG</button>
+  </div>
+
+  <div id="panel" style="position:relative;">
+    <canvas id="display" width="864" height="960" aria-label="Quantized AR output"></canvas>
+    <div id="overlayMsg"></div>
+  </div>
+
+  <!-- Offscreen canvases and WebGL renderer target (hidden) -->
+  <canvas id="lowres" width="216" height="240" class="hidden"></canvas>
+  <canvas id="glcanvas" class="hidden"></canvas>
+
+  <script type="module">
+    // Import Three.js from a CDN
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+    // (We avoid example helper imports to keep this single-file simple.)
+
+    const COLS = 216, ROWS = 240, SCALE = 4; // 4x upscale → 864x960
+    const Q = (c) => (Math.floor(c/64) + 1) * 64 - 1; // {63,127,191,255}
+
+    const startBtn = document.getElementById('startBtn');
+    const placeBtn = document.getElementById('placeBtn');
+    const endBtn = document.getElementById('endBtn');
+    const saveBtn = document.getElementById('saveBtn');
+
+    const disp = document.getElementById('display');
+    const dctx = disp.getContext('2d');
+    dctx.imageSmoothingEnabled = false;
+
+    const low = document.getElementById('lowres');
+    const lctx = low.getContext('2d', { willReadFrequently: true });
+    lctx.imageSmoothingEnabled = false;
+
+    const glcanvas = document.getElementById('glcanvas');
+
+    const overlayMsg = document.getElementById('overlayMsg');
+    function showMsg(txt, ms=1500) {
+      overlayMsg.textContent = txt;
+      overlayMsg.style.display = 'block';
+      if (showMsg._t) clearTimeout(showMsg._t);
+      showMsg._t = setTimeout(()=> overlayMsg.style.display = 'none', ms);
+    }
+
+    let renderer, scene, camera;
+    let xrSession = null;
+    let refSpace = null;
+    let viewerSpace = null;
+    let hitTestSource = null;
+
+    // Reticle to show potential placement
+    const reticle = new THREE.Mesh(
+      new THREE.RingGeometry(0.08, 0.1, 32).rotateX(-Math.PI/2),
+      new THREE.MeshBasicMaterial({ color: 0x00ff88 })
+    );
+    reticle.matrixAutoUpdate = false;
+    reticle.visible = false;
+
+    // The anchored circle we place
+    let circle = null;
+    let anchor = null;
+    let anchorObj = null;
+
+    function quantizeAndBlitFromGL() {
+      // Draw the WebGL canvas into low-res 216x240
+      lctx.drawImage(renderer.domElement, 0, 0, COLS, ROWS);
+      const img = lctx.getImageData(0, 0, COLS, ROWS);
+      const data = img.data;
+      for (let i=0; i<data.length; i+=4) {
+        data[i]   = Q(data[i]);
+        data[i+1] = Q(data[i+1]);
+        data[i+2] = Q(data[i+2]);
+      }
+      lctx.putImageData(img, 0, 0);
+
+      // Upscale to display canvas (864x960) without smoothing
+      dctx.clearRect(0,0,disp.width, disp.height);
+      dctx.drawImage(low, 0, 0, disp.width, disp.height);
+    }
+
+    function createRenderer() {
+      renderer = new THREE.WebGLRenderer({ canvas: glcanvas, alpha: true, antialias: false, preserveDrawingBuffer: true });
+      renderer.setSize(COLS, ROWS, false); // logical render size matches low res
+      renderer.xr.enabled = true;
+      renderer.xr.setFoveation(1.0);
+
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera();
+      scene.add(camera);
+
+      // Simple lighting for visibility
+      const amb = new THREE.HemisphereLight(0xffffff, 0x444444, 1.0);
+      scene.add(amb);
+      const dir = new THREE.DirectionalLight(0xffffff, 0.6);
+      dir.position.set(0.5, 1, 0.2);
+      scene.add(dir);
+
+      scene.add(reticle);
+    }
+
+    async function startAR() {
+      if (!('xr' in navigator)) {
+        showMsg('WebXR not available. Try Chrome on Android (HTTPS) with ARCore.');
+        return;
+      }
+      const supported = await navigator.xr.isSessionSupported('immersive-ar');
+      if (!supported) {
+        showMsg('immersive-ar not supported on this browser/device.');
+        return;
+      }
+
+      createRenderer();
+
+      const init = {
+        requiredFeatures: ['hit-test'],
+        optionalFeatures: ['anchors', 'dom-overlay'],
+        domOverlay: { root: document.body }
+      };
+
+      try {
+        xrSession = await navigator.xr.requestSession('immersive-ar', init);
+      } catch (e) {
+        showMsg('AR session failed: ' + e.message);
+        return;
+      }
+
+      renderer.xr.setReferenceSpaceType('local');
+      await renderer.xr.setSession(xrSession);
+
+      refSpace = await xrSession.requestReferenceSpace('local');
+      viewerSpace = await xrSession.requestReferenceSpace('viewer');
+      hitTestSource = await xrSession.requestHitTestSource({ space: viewerSpace });
+
+      xrSession.addEventListener('end', onEnd);
+      startBtn.classList.add('hidden');
+      endBtn.classList.remove('hidden');
+      placeBtn.classList.remove('hidden');
+      saveBtn.disabled = false;
+
+      renderer.setAnimationLoop(onXRFrame);
+    }
+
+    function onEnd() {
+      renderer.setAnimationLoop(null);
+      xrSession = null;
+      hitTestSource = null;
+      anchor = null;
+      startBtn.classList.remove('hidden');
+      endBtn.classList.add('hidden');
+      placeBtn.classList.add('hidden');
+    }
+
+    function onXRFrame(t, frame) {
+      const session = frame.session;
+      const pose = frame.getViewerPose(refSpace);
+      if (!pose) return;
+
+      // Hit testing for reticle
+      if (hitTestSource) {
+        const results = frame.getHitTestResults(hitTestSource);
+        if (results.length > 0) {
+          const hit = results[0];
+          const hitPose = hit.getPose(refSpace);
+          reticle.visible = true;
+          reticle.matrix.fromArray(hitPose.transform.matrix);
+        } else {
+          reticle.visible = false;
+        }
+      }
+
+      // Update anchor object transform if we created one
+      if (anchor && anchor.anchorSpace && anchorObj) {
+        const aPose = frame.getPose(anchor.anchorSpace, refSpace);
+        if (aPose) {
+          anchorObj.matrix.fromArray(aPose.transform.matrix);
+          anchorObj.visible = true;
+        } else {
+          anchorObj.visible = false;
+        }
+      }
+
+      renderer.render(scene, camera);
+      // Post-process → 216x240 → quantize → upscale to display
+      quantizeAndBlitFromGL();
+    }
+
+    async function placeCircle() {
+      if (!xrSession) return;
+      const frame = renderer.xr.getFrame();
+      if (!frame || !hitTestSource) { showMsg('Move to find a surface first.'); return; }
+      const results = frame.getHitTestResults(hitTestSource);
+      if (results.length === 0) { showMsg('No plane found yet—keep moving.'); return; }
+      const hit = results[0];
+
+      // Use anchors if available, else fall back to static placement
+      const hitPose = hit.getPose(refSpace);
+      try {
+        if ('createAnchor' in hit) {
+          anchor = await hit.createAnchor();
+        } else if ('createAnchor' in xrSession) {
+          anchor = await xrSession.createAnchor(hitPose.transform, refSpace);
+        }
+      } catch (e) {
+        console.warn('Anchor creation failed; falling back to static.', e);
+        anchor = null;
+      }
+
+      if (!circle) {
+        const geom = new THREE.CircleGeometry(0.15, 64);
+        const mat = new THREE.MeshBasicMaterial({ color: 0xff3366, transparent: true, opacity: 0.9 });
+        circle = new THREE.Mesh(geom, mat);
+        circle.rotation.x = -Math.PI/2;
+      }
+
+      if (anchor && anchor.anchorSpace) {
+        if (!anchorObj) {
+          anchorObj = new THREE.Object3D();
+          anchorObj.matrixAutoUpdate = false;
+          scene.add(anchorObj);
+        }
+        anchorObj.add(circle);
+        showMsg('Circle anchored.');
+      } else {
+        // Static placement at last hit pose
+        circle.position.set(hitPose.transform.position.x, 0.002, hitPose.transform.position.z);
+        circle.rotation.x = -Math.PI/2;
+        circle.updateMatrix();
+        scene.add(circle);
+        showMsg('Circle placed (no anchor support).');
+      }
+    }
+
+    function endAR() {
+      if (xrSession) xrSession.end();
+    }
+
+    startBtn.addEventListener('click', startAR);
+    placeBtn.addEventListener('click', placeCircle);
+    endBtn.addEventListener('click', endAR);
+    saveBtn.addEventListener('click', () => {
+      const link = document.createElement('a');
+      link.download = 'ar_216x240_palette.png';
+      link.href = disp.toDataURL('image/png');
+      link.click();
+    });
+  </script>
+</body>
+</html>
