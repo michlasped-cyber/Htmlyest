@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+  <title>Camera → 216×240 @ 4³ Colors (4×4px cells)</title>
+  <style>
+    :root { --pad: 16px; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      margin: var(--pad);
+      line-height: 1.45;
+      background: #111;
+      color: #eee;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.2rem; }
+    p { margin: 0 0 10px; color: #cfcfcf; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+    button, select {
+      padding: 8px 12px; border: 1px solid #444; background: #1c1c1c; color: #eee; border-radius: 8px; cursor: pointer;
+    }
+    button:hover { background: #242424; }
+    canvas {
+      image-rendering: pixelated;
+      border: 1px solid #444;
+      display: block;
+      margin-top: 12px;
+      width: min(100%, 864px);
+      height: auto;
+      aspect-ratio: 864 / 960;
+      background: #000;
+    }
+    .hint { font-size: 0.9rem; opacity: 0.9; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <h1>Camera → 216×240 cells, 4×4px, 4³-color palette</h1>
+  <p class="hint">Press <strong>Start camera</strong> and grant permission. The feed is quantized so each channel ∈ {63, 127, 191, 255}.</p>
+
+  <div class="row">
+    <button id="startBtn">Start camera</button>
+    <button id="stopBtn" class="hidden">Stop</button>
+    <button id="flipBtn" class="hidden">Flip camera</button>
+    <button id="saveBtn" disabled>Save PNG</button>
+    <select id="deviceSelect" class="hidden"></select>
+  </div>
+
+  <canvas id="display" width="864" height="960" aria-label="Quantized camera"></canvas>
+
+  <!-- Hidden video element just for capturing stream -->
+  <video id="video" playsinline muted class="hidden"></video>
+
+  <script>
+  (function() {
+    const COLS = 216, ROWS = 240, CELL = 4;
+    const PAL_Q = (c) => (Math.floor(c / 64) + 1) * 64 - 1; // → {63,127,191,255}
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn  = document.getElementById('stopBtn');
+    const flipBtn  = document.getElementById('flipBtn');
+    const saveBtn  = document.getElementById('saveBtn');
+    const deviceSelect = document.getElementById('deviceSelect');
+
+    const video = document.getElementById('video');
+    const disp = document.getElementById('display');
+    const dctx = disp.getContext('2d', { willReadFrequently: false });
+    dctx.imageSmoothingEnabled = false;
+
+    // Offscreen working canvas at logical resolution (216x240)
+    const work = document.createElement('canvas');
+    work.width = COLS; work.height = ROWS;
+    const wctx = work.getContext('2d', { willReadFrequently: true });
+    wctx.imageSmoothingEnabled = false;
+
+    let animId = null;
+    let currentStream = null;
+    let facing = 'environment'; // try back camera first when available
+
+    async function listVideoInputs() {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const vids = devices.filter(d => d.kind === 'videoinput');
+        deviceSelect.innerHTML = '';
+        vids.forEach((d, i) => {
+          const opt = document.createElement('option');
+          opt.value = d.deviceId;
+          opt.textContent = d.label || 'Camera ' + (i+1);
+          deviceSelect.appendChild(opt);
+        });
+        deviceSelect.classList.toggle('hidden', vids.length <= 1);
+        flipBtn.classList.toggle('hidden', vids.length <= 1);
+      } catch (e) { /* ignore */ }
+    }
+
+    function computeCrop(videoWidth, videoHeight) {
+      // Crop source from the video to match the 216x240 aspect (0.9), center-cropped
+      const targetAR = COLS / ROWS; // 0.9
+      const srcAR = videoWidth / videoHeight;
+      let sx, sy, sw, sh;
+      if (srcAR > targetAR) {
+        // too wide → crop width
+        sh = videoHeight;
+        sw = sh * targetAR;
+        sx = (videoWidth - sw) / 2;
+        sy = 0;
+      } else {
+        // too tall → crop height
+        sw = videoWidth;
+        sh = sw / targetAR;
+        sx = 0;
+        sy = (videoHeight - sh) / 2;
+      }
+      return { sx, sy, sw, sh };
+    }
+
+    function quantizeImageData(imgData) {
+      const data = imgData.data;
+      for (let i = 0; i < data.length; i += 4) {
+        data[i]   = PAL_Q(data[i]);     // R
+        data[i+1] = PAL_Q(data[i+1]);   // G
+        data[i+2] = PAL_Q(data[i+2]);   // B
+        // alpha unchanged
+      }
+    }
+
+    function renderFrame() {
+      if (!currentStream) return;
+
+      const vw = video.videoWidth || 640;
+      const vh = video.videoHeight || 480;
+      const { sx, sy, sw, sh } = computeCrop(vw, vh);
+
+      // Draw the cropped video frame into 216x240 work canvas
+      wctx.drawImage(video, sx, sy, sw, sh, 0, 0, COLS, ROWS);
+
+      // Quantize to palette
+      const img = wctx.getImageData(0, 0, COLS, ROWS);
+      quantizeImageData(img);
+      wctx.putImageData(img, 0, 0);
+
+      // Upscale to display at 4x without smoothing (each logical pixel → 4x4 cell)
+      dctx.clearRect(0, 0, disp.width, disp.height);
+      dctx.drawImage(work, 0, 0, disp.width, disp.height);
+
+      animId = requestAnimationFrame(renderFrame);
+    }
+
+    async function startCamera(deviceId = null) {
+      stopCamera();
+
+      const constraints = {
+        audio: false,
+        video: deviceId ? { deviceId: { exact: deviceId } } : {
+          facingMode: facing,
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+      };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        currentStream = stream;
+        video.srcObject = stream;
+        await video.play();
+        startBtn.classList.add('hidden');
+        stopBtn.classList.remove('hidden');
+        saveBtn.disabled = false;
+
+        await listVideoInputs();
+        renderFrame();
+      } catch (err) {
+        alert('Camera access failed: ' + err.message + '\nPlease allow camera permission and try again.');
+        console.error(err);
+      }
+    }
+
+    function stopCamera() {
+      if (animId) {
+        cancelAnimationFrame(animId);
+        animId = null;
+      }
+      if (currentStream) {
+        currentStream.getTracks().forEach(t => t.stop());
+        currentStream = null;
+      }
+      stopBtn.classList.add('hidden');
+      startBtn.classList.remove('hidden');
+    }
+
+    startBtn.addEventListener('click', () => startCamera());
+    stopBtn.addEventListener('click', stopCamera);
+
+    flipBtn.addEventListener('click', async () => {
+      // Toggle facing mode if no device selection; otherwise cycle select
+      if (!deviceSelect.classList.contains('hidden') && deviceSelect.options.length > 1) {
+        const idx = deviceSelect.selectedIndex;
+        deviceSelect.selectedIndex = (idx + 1) % deviceSelect.options.length;
+        startCamera(deviceSelect.value);
+      } else {
+        facing = (facing === 'environment') ? 'user' : 'environment';
+        startCamera();
+      }
+    });
+
+    deviceSelect.addEventListener('change', () => startCamera(deviceSelect.value));
+
+    saveBtn.addEventListener('click', () => {
+      const link = document.createElement('a');
+      link.download = 'camera_216x240_palette.png';
+      link.href = disp.toDataURL('image/png');
+      link.click();
+    });
+
+    // If permissions were previously granted, we can optionally auto-start after a gesture.
+    document.addEventListener('visibilitychange', async () => {
+      if (!document.hidden && !currentStream && startBtn.classList.contains('hidden')) {
+        startCamera();
+      }
+    });
+  })();
+  </script>
+</body>
+</html>
